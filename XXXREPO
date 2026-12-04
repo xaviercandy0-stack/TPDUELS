@@ -1,5 +1,5 @@
--- TP-Kill Multi v1 — PlaceId 135856908115931
--- TP-kill por proximidad con CupidKarambit, invisible local, auto-shoot y aimbot/aimlock con GUI.
+-- TP-Kill Multi v1.1 — PlaceId 135856908115931
+-- TP-kill por proximidad, invisible local, auto-shoot con aim real, aimbot/aimlock, GUI.
 
 if game.PlaceId ~= 135856908115931 then return end
 
@@ -10,10 +10,13 @@ local CONFIG = {
     maxTeleportDist = 60,
     swingCooldown = 0.15,
     autoShootCooldown = 0.18,
-    autoShootViewportOnly = true,
+    autoShootMaxRange = 80,        -- 0 = sin límite
+    autoShootSnapCamera = true,    -- false si el arma usa solo HRP direction
     aimbotSmoothing = 0.15,
     aimlockSmoothing = 0.95,
     aimFov = 300,
+    gunName = "HexaSniper",
+    knifeName = "CupidKarambit",
     keybinds = {
         toggleGui = Enum.KeyCode.RightShift,
         tpKill    = Enum.KeyCode.Z,
@@ -46,6 +49,7 @@ local state = {
     aimConnection = nil,
     aimOrigCFrame = nil,
     aimOrigType = nil,
+    autoShootBusy = false,
     features = { tpKill=false, invisible=false, autoShoot=false, aimbot=false, aimlock=false },
 }
 
@@ -73,15 +77,27 @@ local function getTargetChar(plr)
     return c, hum, hrp
 end
 
+-- Team check defensivo: si hay Teams respeta; si no, todo es enemigo.
+-- Añade aliados manualmente: getgenv().__ugcAllyList = {[UserId]=true}
+local function isEnemy(plr)
+    if not plr or plr == lp then return false end
+    if lp.Team and plr.Team and lp.Team == plr.Team then return false end
+    local lt = lp:GetAttribute("Team"); local pt = plr:GetAttribute("Team")
+    if lt ~= nil and pt ~= nil and lt == pt then return false end
+    local ally = getgenv and getgenv().__ugcAllyList
+    if type(ally) == "table" and ally[plr.UserId] then return false end
+    return true
+end
+
 local function findKnife()
     local c = lp.Character
     if c then
-        local t = c:FindFirstChild("CupidKarambit")
+        local t = c:FindFirstChild(CONFIG.knifeName)
         if t and t:IsA("Tool") then return t end
     end
     local bp = lp:FindFirstChild("Backpack")
     if bp then
-        local t = bp:FindFirstChild("CupidKarambit")
+        local t = bp:FindFirstChild(CONFIG.knifeName)
         if t and t:IsA("Tool") then return t end
     end
     return nil
@@ -92,19 +108,89 @@ local function getClosestEnemy()
     if not hrp then return nil end
     local best, bestDist = nil, math.huge
     for _, plr in ipairs(Players:GetPlayers()) do
-        local _, _, tHrp = getTargetChar(plr)
-        if tHrp then
-            local d = (hrp.Position - tHrp.Position).Magnitude
-            if d < bestDist then bestDist = d; best = plr end
+        if isEnemy(plr) then
+            local _, _, tHrp = getTargetChar(plr)
+            if tHrp then
+                local d = (hrp.Position - tHrp.Position).Magnitude
+                if d < bestDist then bestDist = d; best = plr end
+            end
         end
     end
     return best
+end
+
+local function getClosestEnemyAnyDirection()
+    local _, _, hrp = getChar()
+    if not hrp then return nil end
+    local bestPlr, bestHrp, bestDist = nil, nil, math.huge
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if isEnemy(plr) then
+            local _, _, tHrp = getTargetChar(plr)
+            if tHrp then
+                local d = (hrp.Position - tHrp.Position).Magnitude
+                if d < bestDist then
+                    bestDist = d; bestPlr = plr; bestHrp = tHrp
+                end
+            end
+        end
+    end
+    return bestPlr, bestHrp, bestDist
 end
 
 local function jitterOffset()
     local ang = math.rad(math.random(-35, 35))
     local r = math.random(1, 3)
     return Vector3.new(math.cos(ang) * r, math.random(0, 2), math.sin(ang) * r)
+end
+
+-- Orienta HRP (horizontal) + cámara hacia targetHrp. Devuelve estado guardado de cámara.
+local function aimAt(targetHrp)
+    local char, hum, hrp = getChar()
+    if not hrp or not targetHrp or not hum or hum.Health <= 0 then return nil end
+    local myPos = hrp.Position
+    local tPos = targetHrp.Position
+    local flat = Vector3.new(tPos.X, myPos.Y, tPos.Z)
+    if (flat - myPos).Magnitude > 0.05 then
+        pcall(function() hrp.CFrame = CFrame.lookAt(myPos, flat) end)
+    end
+    if not CONFIG.autoShootSnapCamera then return { cam = false } end
+    local cam = Workspace.CurrentCamera
+    if not cam then return { cam = false } end
+    local saved = { cam = true, cframe = cam.CFrame, ctype = cam.CameraType }
+    pcall(function()
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CFrame.lookAt(cam.CFrame.Position, tPos)
+    end)
+    return saved
+end
+
+local function restoreCameraState(saved)
+    if not saved or not saved.cam then return end
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    pcall(function()
+        if saved.cframe then cam.CFrame = saved.cframe end
+        if saved.ctype then cam.CameraType = saved.ctype end
+    end)
+end
+
+local function equipGun()
+    local char = lp.Character
+    if not char then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return nil end
+    local equipped = char:FindFirstChild(CONFIG.gunName)
+    if equipped and equipped:IsA("Tool") then return equipped end
+    local bp = lp:FindFirstChild("Backpack")
+    if bp then
+        local gun = bp:FindFirstChild(CONFIG.gunName)
+        if gun and gun:IsA("Tool") then
+            pcall(function() hum:EquipTool(gun) end)
+            task.wait()
+            return char:FindFirstChild(CONFIG.gunName)
+        end
+    end
+    return char:FindFirstChildOfClass("Tool")
 end
 
 local function setFeature(name, value)
@@ -199,9 +285,7 @@ local closeCorner = Instance.new("UICorner"); closeCorner.CornerRadius = UDim.ne
 local dragging, dragStart, startPos
 title.InputBegan:Connect(function(inp)
     if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
-        dragging = true
-        dragStart = inp.Position
-        startPos = main.Position
+        dragging = true; dragStart = inp.Position; startPos = main.Position
     end
 end)
 track(UIS.InputChanged:Connect(function(inp)
@@ -267,7 +351,6 @@ end))
 -- ========== LÓGICA ==========
 function tpKill(targetPlayer)
     if not targetPlayer or targetPlayer == lp then return false end
-
     local knife0 = findKnife()
     if not knife0 then return false end
     if os.clock() - (state.toolCooldowns[knife0.Name] or 0) < CONFIG.swingCooldown then return false end
@@ -287,7 +370,7 @@ function tpKill(targetPlayer)
         if state.tpGeneration ~= myGen then return false end
         char = getChar()
         if not char then return false end
-        knife = char:FindFirstChild("CupidKarambit")
+        knife = char:FindFirstChild(CONFIG.knifeName)
         if not knife or not knife:IsA("Tool") then return false end
     end
 
@@ -329,7 +412,7 @@ function tpKill(targetPlayer)
     if not finalChar then return false end
     local _, _, tHrpFinal = getTargetChar(targetPlayer)
     if not tHrpFinal then return false end
-    local currentKnife = finalChar:FindFirstChild("CupidKarambit")
+    local currentKnife = finalChar:FindFirstChild(CONFIG.knifeName)
     if not currentKnife or not currentKnife:IsA("Tool") then return false end
 
     state.toolCooldowns[currentKnife.Name] = os.clock()
@@ -364,29 +447,66 @@ setInvisible = function(on)
     end
 end
 
+-- Auto-shoot: elige el enemigo MÁS CERCANO en cualquier dirección (no viewport),
+-- orienta HRP+cámara, espera 1 frame, revalida y Activate. Restaura cámara.
+-- Un objetivo por tick → no se traba con varios.
 autoShootTick = function()
-    local char = lp.Character
-    if not char then return end
-    local tool = char:FindFirstChildOfClass("Tool")
-    if not tool then return end
-    if os.clock() - (state.toolCooldowns[tool.Name] or 0) < CONFIG.autoShootCooldown then return end
+    if state.autoShootBusy then return end
+    state.autoShootBusy = true
 
-    if CONFIG.autoShootViewportOnly then
-        local cam = Workspace.CurrentCamera
-        if not cam then return end
-        local anyOnScreen = false
-        for _, plr in ipairs(Players:GetPlayers()) do
-            local _, _, tHrp = getTargetChar(plr)
-            if tHrp then
-                local _, onScreen = cam:WorldToViewportPoint(tHrp.Position)
-                if onScreen then anyOnScreen = true; break end
-            end
-        end
-        if not anyOnScreen then return end
+    local char, hum, hrp = getChar()
+    if not char or not hum or hum.Health <= 0 then
+        state.autoShootBusy = false
+        return
     end
 
-    state.toolCooldowns[tool.Name] = os.clock()
-    pcall(function() tool:Activate() end)
+    local targetPlr, targetHrp, targetDist = getClosestEnemyAnyDirection()
+    if not targetPlr or not targetHrp then
+        state.autoShootBusy = false
+        return
+    end
+    if CONFIG.autoShootMaxRange > 0 and targetDist > CONFIG.autoShootMaxRange then
+        state.autoShootBusy = false
+        return
+    end
+
+    local tool = equipGun()
+    if not tool then state.autoShootBusy = false; return end
+    if os.clock() - (state.toolCooldowns[tool.Name] or 0) < CONFIG.autoShootCooldown then
+        state.autoShootBusy = false
+        return
+    end
+
+    -- girar personaje + cámara hacia el enemigo
+    local savedCam = aimAt(targetHrp)
+    task.wait() -- deja que la rotación se asiente antes del Activate
+
+    -- revalidar todo tras el frame
+    local char2, hum2, hrp2 = getChar()
+    if not char2 or not hum2 or not hrp2 or hum2.Health <= 0 then
+        restoreCameraState(savedCam)
+        state.autoShootBusy = false
+        return
+    end
+    local _, _, tHrp2 = getTargetChar(targetPlr)
+    if not tHrp2 then
+        restoreCameraState(savedCam)
+        state.autoShootBusy = false
+        return
+    end
+    local currentTool = char2:FindFirstChild(tool.Name)
+    if not currentTool or not currentTool:IsA("Tool") then
+        restoreCameraState(savedCam)
+        state.autoShootBusy = false
+        return
+    end
+
+    state.toolCooldowns[currentTool.Name] = os.clock()
+    pcall(function() currentTool:Activate() end)
+    task.wait(0.05)
+
+    restoreCameraState(savedCam)
+    state.autoShootBusy = false
 end
 
 local function getAimTarget()
@@ -395,13 +515,15 @@ local function getAimTarget()
     local center = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
     local best, bestScore = nil, math.huge
     for _, plr in ipairs(Players:GetPlayers()) do
-        local _, _, tHrp = getTargetChar(plr)
-        if tHrp then
-            local sp, onScreen = cam:WorldToViewportPoint(tHrp.Position)
-            if onScreen and sp.Z > 0 then
-                local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-                if d < CONFIG.aimFov and d < bestScore then
-                    bestScore = d; best = tHrp
+        if isEnemy(plr) then
+            local _, _, tHrp = getTargetChar(plr)
+            if tHrp then
+                local sp, onScreen = cam:WorldToViewportPoint(tHrp.Position)
+                if onScreen and sp.Z > 0 then
+                    local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                    if d < CONFIG.aimFov and d < bestScore then
+                        bestScore = d; best = tHrp
+                    end
                 end
             end
         end
@@ -417,7 +539,9 @@ startAim = function(smoothing)
         state.aimOrigType = cam.CameraType
         cam.CameraType = Enum.CameraType.Scriptable
     end
-    if state.aimConnection then pcall(function() state.aimConnection:Disconnect() end); state.aimConnection = nil end
+    if state.aimConnection then
+        pcall(function() state.aimConnection:Disconnect() end); state.aimConnection = nil
+    end
     state.aimConnection = RunService.RenderStepped:Connect(function()
         local cam2 = Workspace.CurrentCamera
         if not cam2 then return end
@@ -430,7 +554,9 @@ startAim = function(smoothing)
 end
 
 stopAim = function()
-    if state.aimConnection then pcall(function() state.aimConnection:Disconnect() end); state.aimConnection = nil end
+    if state.aimConnection then
+        pcall(function() state.aimConnection:Disconnect() end); state.aimConnection = nil
+    end
     local cam = Workspace.CurrentCamera
     if cam and state.aimOrigType then
         cam.CameraType = state.aimOrigType

@@ -1,0 +1,864 @@
+-- MVS HUB v2.1 (TikTok style) — PlaceId 135856908115931
+-- Silent aim real (FireServer hook), ESP box, TP-kill, FOV slider, UI touch.
+
+-- ========== DEBUG + GUARD ==========
+print("[MVS] 1. arrancando")
+if game.PlaceId ~= 135856908115931 then
+    warn("[MVS] PlaceId distinto (" .. game.PlaceId .. "). Abortando.")
+    return
+end
+
+-- ========== CONFIG ==========
+local CONFIG = {
+    accent   = Color3.fromRGB(85, 170, 127),
+    bg       = Color3.fromRGB(22, 22, 28),
+    panel    = Color3.fromRGB(38, 38, 46),
+    panelAlt = Color3.fromRGB(48, 48, 58),
+    text     = Color3.fromRGB(235, 238, 245),
+    dim      = Color3.fromRGB(150, 155, 170),
+    red      = Color3.fromRGB(220, 70, 70),
+    silentAimFov = 140,
+    tpKillCooldown = 0.25,
+    gunName  = "HexaSniper",
+    knifeName = "CupidKarambit",
+}
+
+-- ========== SERVICES ==========
+print("[MVS] 2. services")
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS        = game:GetService("UserInputService")
+local Workspace  = game:GetService("Workspace")
+local lp = Players.LocalPlayer
+if not lp then warn("[MVS] sin LocalPlayer"); return end
+
+-- ========== ENV ==========
+local _genv = (type(getgenv) == "function" and getgenv()) or (type(getfenv) == "function" and getfenv()) or _G
+if type(_genv.MVSCleanup) == "function" then pcall(_genv.MVSCleanup) end
+if _genv.MVSHub and typeof(_genv.MVSHub) == "Instance" then pcall(function() _genv.MVSHub:Destroy() end) end
+
+local caps = {
+    getrawmetatable = type(getrawmetatable) == "function",
+    newcclosure     = type(newcclosure) == "function",
+    setreadonly     = type(setreadonly) == "function",
+    Drawing         = type(Drawing) == "table",
+    gethui          = type(gethui) == "function",
+    hookmetamethod  = type(hookmetamethod) == "function",
+}
+print("[MVS] 3. caps:", "hook=", caps.getrawmetatable and caps.newcclosure, "Drawing=", caps.Drawing)
+
+-- ========== STATE ==========
+local state = {
+    features = {
+        silentAim=false, aimbotVisibleOnly=false,
+        esp=false, espBox=false, espLine=false, espHealth=false, espDistance=false,
+        tpKill=false, invisible=false,
+    },
+    espColor = _genv.__mvsEspColor or Color3.fromRGB(220, 70, 70),
+    fov = CONFIG.silentAimFov,
+    tpGen = 0,
+    tpBusy = false,
+    invisibleOrig = {},
+    drawings = {},
+    connections = {},
+    fovCircle = nil,
+}
+local function track(c) table.insert(state.connections, c); return c end
+
+-- ========== GUI (crear PRIMERO, verificar) ==========
+print("[MVS] 4. creando ScreenGui")
+local gui = Instance.new("ScreenGui")
+gui.Name = "MVSHub"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999999
+gui.Enabled = true
+
+local function tryParent(parentFn, name)
+    local ok, parent = pcall(parentFn)
+    if not ok or not parent or typeof(parent) ~= "Instance" then return false end
+    local ok2 = pcall(function() gui.Parent = parent end)
+    if ok2 and gui.Parent == parent then
+        print("[MVS]    parent =", parent:GetFullName())
+        return true
+    end
+    return false
+end
+
+local parented = tryParent(function() return lp:WaitForChild("PlayerGui", 5) end, "PlayerGui")
+if not parented and caps.gethui then
+    parented = tryParent(function() return gethui() end, "gethui")
+end
+if not parented then
+    parented = tryParent(function() return game:GetService("CoreGui") end, "CoreGui")
+end
+if not parented then
+    warn("[MVS] 4b. NO se pudo parentear ScreenGui. Abortando.")
+    return
+end
+
+_genv.MVSHub = gui
+print("[MVS] 4c. ScreenGui parenteado OK, Visible y Enabled forzados")
+
+-- ========== MAIN FRAME ==========
+local main = Instance.new("Frame")
+main.Name = "MainFrame"
+main.Size = UDim2.fromOffset(320, 420)
+main.Position = UDim2.new(0.5, -160, 0.5, -210)
+main.BackgroundColor3 = CONFIG.bg
+main.BorderSizePixel = 0
+main.Visible = true
+main.Active = true
+main.Parent = gui
+print("[MVS] 5. main frame creado, size =", main.Size, "visible =", main.Visible)
+
+local mainCorner = Instance.new("UICorner"); mainCorner.CornerRadius = UDim.new(0, 10); mainCorner.Parent = main
+local mainStroke = Instance.new("UIStroke"); mainStroke.Color = Color3.fromRGB(60, 60, 72); mainStroke.Thickness = 1.5; mainStroke.Parent = main
+
+-- ========== HEADER ==========
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 40)
+header.BackgroundTransparency = 1
+header.Active = true
+header.Parent = main
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -80, 1, 0)
+titleLabel.Position = UDim2.fromOffset(16, 0)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "MVS HUB · " .. lp.Name
+titleLabel.TextColor3 = CONFIG.text
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 14
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.Parent = header
+
+local function makeHeaderBtn(xOffset, text, color)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.fromOffset(26, 26)
+    btn.Position = UDim2.new(1, xOffset, 0, 7)
+    btn.BackgroundColor3 = color
+    btn.Text = text
+    btn.TextColor3 = Color3.new(1, 1, 1)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 14
+    btn.BorderSizePixel = 0
+    btn.AutoButtonColor = false
+    btn.Parent = header
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+    return btn
+end
+local closeBtn = makeHeaderBtn(-36, "X", Color3.fromRGB(200, 60, 60))
+local minBtn   = makeHeaderBtn(-66, "–", CONFIG.panelAlt)
+
+-- ========== BODY: SIDEBAR + CONTENT ==========
+local body = Instance.new("Frame")
+body.Size = UDim2.new(1, 0, 1, -90)
+body.Position = UDim2.fromOffset(0, 40)
+body.BackgroundTransparency = 1
+body.Parent = main
+
+local sidebar = Instance.new("Frame")
+sidebar.Size = UDim2.fromOffset(80, 1)
+sidebar.BackgroundTransparency = 1
+sidebar.Parent = body
+local sidebarLayout = Instance.new("UIListLayout")
+sidebarLayout.Padding = UDim.new(0, 4)
+sidebarLayout.Parent = sidebar
+local sidebarPad = Instance.new("UIPadding")
+sidebarPad.PaddingLeft = UDim.new(0, 6)
+sidebarPad.PaddingTop = UDim.new(0, 6)
+sidebarPad.Parent = sidebar
+
+local contentHolder = Instance.new("Frame")
+contentHolder.Size = UDim2.new(1, -86, 1, -6)
+contentHolder.Position = UDim2.fromOffset(86, 6)
+contentHolder.BackgroundTransparency = 1
+contentHolder.Parent = body
+
+local pages = {}
+local currentTab = nil
+local tabButtons = {}
+
+local function showTab(name)
+    for tabName, frame in pairs(pages) do
+        frame.Visible = (tabName == name)
+    end
+    currentTab = name
+    for tabName, btn in pairs(tabButtons) do
+        btn.BackgroundColor3 = (tabName == name) and CONFIG.accent or CONFIG.panel
+    end
+end
+
+local function makeTab(name, label)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -6, 0, 36)
+    btn.BackgroundColor3 = CONFIG.panel
+    btn.Text = label
+    btn.TextColor3 = CONFIG.text
+    btn.Font = Enum.Font.GothamSemibold
+    btn.TextSize = 11
+    btn.BorderSizePixel = 0
+    btn.AutoButtonColor = false
+    btn.Parent = sidebar
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+    btn.Activated:Connect(function() showTab(name) end)
+    tabButtons[name] = btn
+
+    local page = Instance.new("ScrollingFrame")
+    page.Name = name
+    page.Size = UDim2.new(1, 0, 1, 0)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 2
+    page.ScrollBarImageColor3 = CONFIG.panelAlt
+    page.CanvasSize = UDim2.new(0, 0, 0, 0)
+    pcall(function() page.AutomaticCanvasSize = Enum.AutomaticSize.Y end)
+    page.Visible = false
+    page.Parent = contentHolder
+    Instance.new("UIListLayout", page).Padding = UDim.new(0, 6)
+    local pp = Instance.new("UIPadding", page); pp.PaddingRight = UDim.new(0, 6); pp.Parent = page
+    pages[name] = page
+    return page
+end
+
+-- ========== UI ELEMENTS ==========
+local function section(parent, text)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -4, 0, 18)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = text:upper()
+    lbl.TextColor3 = CONFIG.accent
+    lbl.TextSize = 10
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = parent
+    return lbl
+end
+
+local function makeToggle(parent, featureName, label)
+    local frame = Instance.new("TextButton")
+    frame.Size = UDim2.new(1, -4, 0, 34)
+    frame.BackgroundColor3 = CONFIG.panel
+    frame.Text = ""
+    frame.BorderSizePixel = 0
+    frame.AutoButtonColor = false
+    frame.Parent = parent
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 6)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -60, 1, 0)
+    lbl.Position = UDim2.fromOffset(14, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label
+    lbl.TextColor3 = CONFIG.text
+    lbl.TextSize = 13
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = frame
+
+    local swBg = Instance.new("Frame")
+    swBg.Size = UDim2.fromOffset(36, 20)
+    swBg.Position = UDim2.new(1, -46, 0.5, -10)
+    swBg.BackgroundColor3 = Color3.fromRGB(55, 58, 68)
+    swBg.BorderSizePixel = 0
+    swBg.Parent = frame
+    Instance.new("UICorner", swBg).CornerRadius = UDim.new(1, 0)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.fromOffset(16, 16)
+    knob.Position = UDim2.fromOffset(2, 2)
+    knob.BackgroundColor3 = Color3.fromRGB(230, 230, 240)
+    knob.BorderSizePixel = 0
+    knob.Parent = swBg
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+    local function render()
+        local on = state.features[featureName]
+        swBg.BackgroundColor3 = on and CONFIG.accent or Color3.fromRGB(55, 58, 68)
+        knob.Position = on and UDim2.fromOffset(18, 2) or UDim2.fromOffset(2, 2)
+    end
+    render()
+
+    frame.Activated:Connect(function()
+        state.features[featureName] = not state.features[featureName]
+        render()
+        if featureName == "silentAim" and state.fovCircle then
+            state.fovCircle.Visible = state.features.silentAim
+        end
+        if featureName == "esp" and not state.features.esp then
+            for _, o in pairs(state.drawings) do
+                pcall(function()
+                    if o.box then o.box.Visible = false end
+                    if o.line then o.line.Visible = false end
+                    if o.txt then o.txt.Visible = false end
+                end)
+            end
+        end
+        if featureName == "tpKill" then
+            if state.features.tpKill then task.spawn(tpKillLoop) else state.tpGen += 1 end
+        end
+        if featureName == "invisible" then setInvisible(state.features.invisible) end
+    end)
+    return frame, render
+end
+
+local function makeSlider(parent, label, minV, maxV, default, onChange)
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(1, -4, 0, 46)
+    frame.BackgroundColor3 = CONFIG.panel
+    frame.BorderSizePixel = 0
+    frame.Parent = parent
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 6)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -80, 0, 18)
+    lbl.Position = UDim2.fromOffset(12, 4)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label
+    lbl.TextColor3 = CONFIG.text
+    lbl.TextSize = 12
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = frame
+
+    local valLabel = Instance.new("TextLabel")
+    valLabel.Size = UDim2.fromOffset(60, 18)
+    valLabel.Position = UDim2.new(1, -72, 0, 4)
+    valLabel.BackgroundTransparency = 1
+    valLabel.Text = tostring(default)
+    valLabel.TextColor3 = CONFIG.accent
+    valLabel.TextSize = 12
+    valLabel.Font = Enum.Font.GothamBold
+    valLabel.TextXAlignment = Enum.TextXAlignment.Right
+    valLabel.Parent = frame
+
+    local minus = Instance.new("TextButton")
+    minus.Size = UDim2.fromOffset(28, 20)
+    minus.Position = UDim2.fromOffset(10, 22)
+    minus.BackgroundColor3 = CONFIG.panelAlt
+    minus.Text = "-"
+    minus.TextColor3 = CONFIG.text
+    minus.TextSize = 16
+    minus.Font = Enum.Font.GothamBold
+    minus.BorderSizePixel = 0
+    minus.Parent = frame
+    Instance.new("UICorner", minus).CornerRadius = UDim.new(0, 4)
+
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(1, -90, 0, 4)
+    bar.Position = UDim2.fromOffset(46, 30)
+    bar.BackgroundColor3 = Color3.fromRGB(60, 62, 72)
+    bar.BorderSizePixel = 0
+    bar.Parent = frame
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
+
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new((default - minV) / (maxV - minV), 0, 1, 0)
+    fill.BackgroundColor3 = CONFIG.accent
+    fill.BorderSizePixel = 0
+    fill.Parent = bar
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+    local plus = Instance.new("TextButton")
+    plus.Size = UDim2.fromOffset(28, 20)
+    plus.Position = UDim2.new(1, -38, 0, 22)
+    plus.BackgroundColor3 = CONFIG.panelAlt
+    plus.Text = "+"
+    plus.TextColor3 = CONFIG.text
+    plus.TextSize = 16
+    plus.Font = Enum.Font.GothamBold
+    plus.BorderSizePixel = 0
+    plus.Parent = frame
+    Instance.new("UICorner", plus).CornerRadius = UDim.new(0, 4)
+
+    local cur = default
+    local step = math.max(1, math.floor((maxV - minV) / 20))
+    local function setV(v)
+        cur = math.clamp(v, minV, maxV)
+        valLabel.Text = tostring(cur)
+        fill.Size = UDim2.new((cur - minV) / (maxV - minV), 0, 1, 0)
+        if onChange then pcall(onChange, cur) end
+    end
+    minus.Activated:Connect(function() setV(cur - step) end)
+    plus.Activated:Connect(function() setV(cur + step) end)
+    return frame, setV
+end
+
+local function makeColorRow(parent, label, getC, setC)
+    local frame = Instance.new("TextButton")
+    frame.Size = UDim2.new(1, -4, 0, 34)
+    frame.BackgroundColor3 = CONFIG.panel
+    frame.Text = ""
+    frame.BorderSizePixel = 0
+    frame.AutoButtonColor = false
+    frame.Parent = parent
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 6)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -60, 1, 0)
+    lbl.Position = UDim2.fromOffset(14, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label
+    lbl.TextColor3 = CONFIG.text
+    lbl.TextSize = 13
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = frame
+
+    local swatch = Instance.new("Frame")
+    swatch.Size = UDim2.fromOffset(36, 22)
+    swatch.Position = UDim2.new(1, -46, 0.5, -11)
+    swatch.BackgroundColor3 = getC()
+    swatch.BorderSizePixel = 0
+    swatch.Parent = frame
+    Instance.new("UICorner", swatch).CornerRadius = UDim.new(0, 4)
+
+    local palette = {
+        Color3.fromRGB(220, 70, 70),
+        Color3.fromRGB(90, 160, 255),
+        Color3.fromRGB(80, 220, 130),
+        Color3.fromRGB(240, 200, 80),
+        Color3.fromRGB(230, 100, 220),
+        Color3.fromRGB(255, 255, 255),
+    }
+    local idx = 1
+    for i, c in ipairs(palette) do
+        if math.abs(c.R - getC().R) < 0.01 and math.abs(c.G - getC().G) < 0.01 then idx = i break end
+    end
+    frame.Activated:Connect(function()
+        idx = (idx % #palette) + 1
+        local c = palette[idx]
+        swatch.BackgroundColor3 = c
+        setC(c)
+    end)
+    return frame
+end
+
+-- ========== BUILD TABS ==========
+print("[MVS] 6. construyendo tabs")
+local visualsPage = makeTab("visuals", "VISUALS")
+local aimbotPage  = makeTab("aimbot", "AIMBOT")
+local combatPage  = makeTab("combat", "COMBAT")
+local settingsPage = makeTab("settings", "SETTINGS")
+
+-- VISUALS
+section(visualsPage, "ESP")
+makeToggle(visualsPage, "esp", "ESP Master")
+makeToggle(visualsPage, "espBox", "ESP Box")
+makeToggle(visualsPage, "espLine", "ESP Line")
+makeToggle(visualsPage, "espHealth", "ESP Health")
+makeToggle(visualsPage, "espDistance", "ESP Distance")
+makeColorRow(visualsPage, "Color del ESP", function() return state.espColor end, function(c)
+    state.espColor = c
+    _genv.__mvsEspColor = c
+end)
+
+-- AIMBOT
+section(aimbotPage, "Silent Aim")
+makeToggle(aimbotPage, "silentAim", "Activar Silent Aim")
+makeToggle(aimbotPage, "aimbotVisibleOnly", "Solo visibles")
+makeSlider(aimbotPage, "FOV", 40, 400, state.fov, function(v) state.fov = v end)
+
+-- COMBAT
+section(combatPage, "Combat")
+makeToggle(combatPage, "tpKill", "TP-Kill (loop)")
+section(combatPage, "Player")
+makeToggle(combatPage, "invisible", "Invisible (local)")
+
+-- SETTINGS
+section(settingsPage, "Info")
+local infoLabel = Instance.new("TextLabel")
+infoLabel.Size = UDim2.new(1, -4, 0, 60)
+infoLabel.BackgroundColor3 = CONFIG.panel
+infoLabel.Text = "  v2.1 · PlaceId " .. game.PlaceId .. "\n  Hook: " .. tostring(caps.getrawmetatable and caps.newcclosure) .. "\n  Drawing: " .. tostring(caps.Drawing)
+infoLabel.TextColor3 = CONFIG.dim
+infoLabel.TextSize = 11
+infoLabel.Font = Enum.Font.Gotham
+infoLabel.TextXAlignment = Enum.TextXAlignment.Left
+infoLabel.TextYAlignment = Enum.TextYAlignment.Top
+infoLabel.Parent = settingsPage
+Instance.new("UICorner", infoLabel).CornerRadius = UDim.new(0, 6)
+local infoPad = Instance.new("UIPadding", infoLabel)
+infoPad.PaddingTop = UDim.new(0, 8); infoPad.PaddingLeft = UDim.new(0, 8); infoPad.Parent = infoLabel
+
+showTab("visuals")
+print("[MVS] 6b. tabs OK, tab activo = visuals")
+
+-- ========== PLAY BUTTON ==========
+local playBtn = Instance.new("TextButton")
+playBtn.Size = UDim2.new(1, -20, 0, 40)
+playBtn.Position = UDim2.new(0, 10, 1, -50)
+playBtn.BackgroundColor3 = CONFIG.accent
+playBtn.Text = "PLAY"
+playBtn.TextColor3 = Color3.new(1, 1, 1)
+playBtn.Font = Enum.Font.GothamBold
+playBtn.TextSize = 15
+playBtn.BorderSizePixel = 0
+playBtn.AutoButtonColor = false
+playBtn.Parent = main
+Instance.new("UICorner", playBtn).CornerRadius = UDim.new(0, 8)
+
+local reopenBtn = Instance.new("TextButton")
+reopenBtn.Name = "ReopenBtn"
+reopenBtn.Size = UDim2.fromOffset(60, 60)
+reopenBtn.Position = UDim2.new(0, 12, 0, 60)
+reopenBtn.BackgroundColor3 = CONFIG.accent
+reopenBtn.Text = "MVS"
+reopenBtn.TextColor3 = Color3.new(1, 1, 1)
+reopenBtn.Font = Enum.Font.GothamBold
+reopenBtn.TextSize = 13
+reopenBtn.BorderSizePixel = 0
+reopenBtn.AutoButtonColor = false
+reopenBtn.Visible = false
+reopenBtn.Parent = gui
+Instance.new("UICorner", reopenBtn).CornerRadius = UDim.new(1, 0)
+
+local function setMenuOpen(open)
+    main.Visible = open
+    reopenBtn.Visible = not open
+end
+
+playBtn.Activated:Connect(function() setMenuOpen(false) end)
+reopenBtn.Activated:Connect(function() setMenuOpen(true) end)
+closeBtn.Activated:Connect(function() setMenuOpen(false) end)
+
+-- Minimize
+local minimized = false
+local expandedSize = UDim2.fromOffset(320, 420)
+local minSize = UDim2.fromOffset(320, 40)
+minBtn.Activated:Connect(function()
+    minimized = not minimized
+    main.Size = minimized and minSize or expandedSize
+    body.Visible = not minimized
+    playBtn.Visible = not minimized
+    minBtn.Text = minimized and "□" or "–"
+end)
+
+-- Drag on touch
+local dragging, dragStart, startPos
+header.InputBegan:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.MouseButton1
+       or inp.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = inp.Position
+        startPos = main.Position
+    end
+end)
+track(UIS.InputChanged:Connect(function(inp)
+    if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement
+                     or inp.UserInputType == Enum.UserInputType.Touch) then
+        local d = inp.Position - dragStart
+        main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+                                  startPos.Y.Scale, startPos.Y.Offset + d.Y)
+    end
+end))
+track(UIS.InputEnded:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.MouseButton1
+       or inp.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end))
+
+print("[MVS] 7. UI completa")
+
+-- ========== HELPERS ==========
+local function getChar()
+    local c = lp.Character
+    if not c or not c.Parent then return nil end
+    local hum = c:FindFirstChildOfClass("Humanoid")
+    local hrp = c:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp or hum.Health <= 0 then return nil end
+    return c, hum, hrp
+end
+
+local function isEnemy(plr)
+    if not plr or plr == lp then return false end
+    if _genv.__mvsAllies and _genv.__mvsAllies[plr.UserId] then return false end
+    if lp.Team and plr.Team and lp.Team == plr.Team then return false end
+    if lp.TeamColor and plr.TeamColor and lp.TeamColor == plr.TeamColor
+       and not lp.Neutral and not plr.Neutral then return false end
+    return true
+end
+
+local function getGun()
+    local c = lp.Character
+    if not c then return nil end
+    return c:FindFirstChildOfClass("Tool")
+end
+
+local function getSilentTarget()
+    local cam = Workspace.CurrentCamera
+    if not cam then return nil end
+    local cx, cy = cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2
+    local best, bestD = nil, state.fov
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if isEnemy(plr) then
+            local char = plr.Character
+            local head = char and char:FindFirstChild("Head")
+            if head then
+                local visible = true
+                if state.features.aimbotVisibleOnly then
+                    local params = RaycastParams.new()
+                    params.FilterType = Enum.RaycastFilterType.Exclude
+                    params.FilterDescendantsInstances = { lp.Character }
+                    local res = Workspace:Raycast(cam.CFrame.Position, head.Position - cam.CFrame.Position, params)
+                    if res and not res.Instance:IsDescendantOf(char) then visible = false end
+                end
+                if visible then
+                    local sp, on = cam:WorldToViewportPoint(head.Position)
+                    if on and sp.Z > 0 then
+                        local d = math.sqrt((sp.X - cx) ^ 2 + (sp.Y - cy) ^ 2)
+                        if d < bestD then bestD = d; best = head end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- ========== HOOK (pcall, no mata el script) ==========
+print("[MVS] 8. instalando hook (pcall)")
+if caps.getrawmetatable and caps.newcclosure then
+    local hookOK, hookErr = pcall(function()
+        local mt = getrawmetatable(game)
+        local old = mt.__namecall
+        if caps.setreadonly then setreadonly(mt, false) end
+        mt.__namecall = newcclosure(function(self, ...)
+            local method = getnamecallmethod()
+            if (method == "FireServer" or method == "InvokeServer") and state.features.silentAim then
+                local ok, full = pcall(function() return self:GetFullName() end)
+                if ok and full and not full:find("UserGenerated") and not full:find("Analytics") then
+                    local gun = getGun()
+                    if gun then
+                        local target = getSilentTarget()
+                        if target then
+                            local args = table.pack(...)
+                            local modified = false
+                            for i = 1, args.n do
+                                if typeof(args[i]) == "Vector3" then
+                                    args[i] = target.Position
+                                    modified = true
+                                elseif typeof(args[i]) == "CFrame" then
+                                    args[i] = CFrame.new(target.Position) * (args[i] - args[i].Position)
+                                    modified = true
+                                end
+                            end
+                            if modified then
+                                return old(self, table.unpack(args, 1, args.n))
+                            end
+                        end
+                    end
+                end
+            end
+            return old(self, ...)
+        end)
+        if caps.setreadonly then setreadonly(mt, true) end
+    end)
+    if hookOK then
+        print("[MVS] 8b. hook OK")
+    else
+        warn("[MVS] 8b. hook falló:", tostring(hookErr), "- silent aim no funcionará")
+    end
+else
+    warn("[MVS] 8b. hook no disponible en este executor")
+end
+
+-- ========== FOV CIRCLE (Drawing opcional) ==========
+if caps.Drawing then
+    pcall(function()
+        state.fovCircle = Drawing.new("Circle")
+        state.fovCircle.Thickness = 1
+        state.fovCircle.Color = CONFIG.accent
+        state.fovCircle.NumSides = 48
+        state.fovCircle.Radius = state.fov
+        state.fovCircle.Filled = false
+        state.fovCircle.Transparency = 0.7
+        state.fovCircle.Visible = false
+    end)
+    print("[MVS] 8c. FOV circle creado")
+end
+
+-- ========== ESP ==========
+local function getEspObj(plr)
+    if not caps.Drawing then return nil end
+    if not state.drawings[plr] then
+        state.drawings[plr] = {
+            box = Drawing.new("Square"),
+            line = Drawing.new("Line"),
+            txt = Drawing.new("Text"),
+        }
+        local o = state.drawings[plr]
+        o.box.Thickness = 1; o.box.Filled = false; o.box.Transparency = 0.85
+        o.line.Thickness = 1; o.line.Transparency = 0.6
+        o.txt.Size = 12; o.txt.Center = true; o.txt.Outline = true
+        o.txt.OutlineColor = Color3.new(0, 0, 0); o.txt.Color = Color3.fromRGB(240, 240, 245)
+    end
+    return state.drawings[plr]
+end
+
+local function destroyEsp(plr)
+    local o = state.drawings[plr]
+    if not o then return end
+    for _, v in pairs(o) do pcall(function() v:Remove() end) end
+    state.drawings[plr] = nil
+end
+track(Players.PlayerRemoving:Connect(function(p) destroyEsp(p) end))
+
+local function espTick()
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local _, _, myHrp = getChar()
+    local col = state.espColor
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if isEnemy(plr) then
+            local char = plr.Character
+            if char then
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                local head = char:FindFirstChild("Head")
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local o = getEspObj(plr)
+                if o and hrp and head and hum and hum.Health > 0 then
+                    local tS, tOn = cam:WorldToViewportPoint(head.Position + Vector3.new(0, 0.5, 0))
+                    local bS, bOn = cam:WorldToViewportPoint(hrp.Position - Vector3.new(0, 2.7, 0))
+                    if tOn and bOn and tS.Z > 0 and bS.Z > 0 then
+                        local h = math.abs(bS.Y - tS.Y)
+                        local w = h * 0.55
+                        local bx = tS.X - w / 2
+                        local by = math.min(tS.Y, bS.Y)
+                        if state.features.espBox then
+                            o.box.Visible = true; o.box.Color = col
+                            o.box.Size = Vector2.new(w, h); o.box.Position = Vector2.new(bx, by)
+                        else o.box.Visible = false end
+                        if state.features.espLine then
+                            o.line.Visible = true; o.line.Color = col
+                            o.line.From = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y)
+                            o.line.To = Vector2.new(bx + w / 2, by + h)
+                        else o.line.Visible = false end
+                        if state.features.espDistance and myHrp then
+                            local d = (myHrp.Position - hrp.Position).Magnitude
+                            o.txt.Visible = true
+                            o.txt.Text = math.floor(d) .. "m"
+                            o.txt.Position = Vector2.new(bx + w / 2, by + h + 2)
+                        else o.txt.Visible = false end
+                    else
+                        o.box.Visible = false; o.line.Visible = false; o.txt.Visible = false
+                    end
+                elseif o then
+                    o.box.Visible = false; o.line.Visible = false; o.txt.Visible = false
+                end
+            end
+        end
+    end
+end
+
+-- ========== TP-KILL ==========
+local function setInvisible(on)
+    local char = lp.Character
+    if not char then return end
+    if on then
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BasePart") then
+                if not state.invisibleOrig[d] then
+                    state.invisibleOrig[d] = d.Transparency
+                end
+                d.Transparency = 1
+            end
+        end
+    else
+        for inst, t in pairs(state.invisibleOrig) do
+            if inst and inst.Parent then pcall(function() inst.Transparency = t end) end
+        end
+        state.invisibleOrig = {}
+    end
+end
+
+local function findKnife()
+    local c = lp.Character
+    if c then
+        local k = c:FindFirstChild(CONFIG.knifeName)
+        if k then return k end
+    end
+    local bp = lp:FindFirstChild("Backpack")
+    if bp then return bp:FindFirstChild(CONFIG.knifeName) end
+    return nil
+end
+
+function tpKillLoop()
+    if state.tpBusy then return end
+    state.tpBusy = true
+    state.tpGen += 1
+    local myGen = state.tpGen
+
+    while state.features.tpKill and state.tpGen == myGen do
+        local char, hum, hrp = getChar()
+        if not char then break end
+        local knife = findKnife()
+        if not knife then break end
+        if knife.Parent ~= char then
+            pcall(function() hum:EquipTool(knife) end)
+            task.wait()
+            knife = char:FindFirstChild(CONFIG.knifeName)
+            if not knife then task.wait(0.5); continue end
+        end
+        local best, bestHrp, bestD = nil, nil, math.huge
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if isEnemy(plr) then
+                local tChar = plr.Character
+                local tHrp = tChar and tChar:FindFirstChild("HumanoidRootPart")
+                local tHum = tChar and tChar:FindFirstChildOfClass("Humanoid")
+                if tHrp and tHum and tHum.Health > 0 then
+                    local d = (hrp.Position - tHrp.Position).Magnitude
+                    if d < bestD then bestD = d; best = plr; bestHrp = tHrp end
+                end
+            end
+        end
+        if not bestHrp then task.wait(0.3); continue end
+        local lead = bestHrp.AssemblyLinearVelocity * 0.12
+        local target = bestHrp.Position + lead + Vector3.new(math.random(-2,2), 1, math.random(-2,2))
+        pcall(function()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.CFrame = CFrame.new(target)
+        end)
+        task.wait(0.05)
+        if state.tpGen ~= myGen then break end
+        if bestHrp and bestHrp.Parent then
+            local k = char:FindFirstChild(CONFIG.knifeName)
+            if k then pcall(function() k:Activate() end) end
+        end
+        task.wait(CONFIG.tpKillCooldown)
+    end
+    state.tpBusy = false
+end
+
+-- ========== RENDER LOOP ==========
+print("[MVS] 9. render loop")
+track(RunService.RenderStepped:Connect(function()
+    if caps.Drawing and state.fovCircle then
+        local cam = Workspace.CurrentCamera
+        if cam then
+            state.fovCircle.Position = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+            state.fovCircle.Radius = state.fov
+        end
+    end
+    if state.features.esp and caps.Drawing
+       and (state.features.espBox or state.features.espLine or state.features.espDistance) then
+        pcall(espTick)
+    end
+end))
+
+-- ========== CLEANUP ==========
+_genv.MVSCleanup = function()
+    for k in pairs(state.features) do state.features[k] = false end
+    state.tpGen += 1
+    pcall(function() setInvisible(false) end)
+    for _, c in ipairs(state.connections) do pcall(function() c:Disconnect() end) end
+    state.connections = {}
+    for p, _ in pairs(state.drawings) do pcall(destroyEsp, p) end
+    if state.fovCircle then pcall(function() state.fovCircle:Remove() end) end
+    pcall(function() gui:Destroy() end)
+    if _genv.MVSHub == gui then _genv.MVSHub = nil end
+end
+
+print("[MVS] 10. LISTO. Menu debe estar visible en pantalla. Si no, reportar el ultimo [MVS] N que viste.")

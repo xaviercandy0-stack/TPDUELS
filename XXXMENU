@@ -1,17 +1,22 @@
--- TP-Kill Multi v1.2 — PlaceId 135856908115931
--- TP-kill con loop (target móvil), invisible local, auto-shoot con rotación HRP,
--- silent aim (aimbot/aimlock por hook de Tool:Activate), ESP Drawing, GUI con minimize.
+-- TP-Kill Multi v1.3 — PlaceId 135856908115931
+-- Fixes: menú no abre (upvalues, parent verification), cámara no gira en aim/auto-shoot,
+-- tp-kill con predicción de movimiento, ESP limpio con Drawing.
 
-if game.PlaceId ~= 135856908115931 then return end
+if game.PlaceId ~= 135856908115931 then
+    warn(("[UGC] PlaceId mismatch: %d (esperado 135856908115931)"):format(game.PlaceId))
+    return
+end
+print("[UGC] v1.3 arrancando...")
 
 -- ========== CONFIG ==========
 local CONFIG = {
     reach = 8,
     teleportCooldown = 0.25,
     maxTeleportDist = 60,
-    swingCooldown = 0.14,
+    swingCooldown = 0.12,
     killTimeout = 3.0,
-    killMaxNoProgress = 5,
+    killMaxNoProgress = 6,
+    predictionLead = 0.12,          -- segundos de lead para targets en movimiento
     autoShootCooldown = 0.2,
     autoShootMaxRange = 80,
     aimbotFov = 350,
@@ -28,20 +33,36 @@ local CONFIG = {
     },
 }
 
-if getgenv().__ugcMultiCleanup then pcall(getgenv().__ugcMultiCleanup) end
-if getgenv().__ugcMulti then
-    pcall(function() getgenv().__ugcMulti:Destroy() end)
-    getgenv().__ugcMulti = nil
+-- ========== CLEANUP PREVIO ==========
+local _genv = (type(getgenv) == "function" and getgenv()) or _G
+if type(_genv.__ugcMultiCleanup) == "function" then
+    pcall(_genv.__ugcMultiCleanup)
 end
+if _genv.__ugcMulti and typeof(_genv.__ugcMulti) == "Instance" then
+    pcall(function() _genv.__ugcMulti:Destroy() end)
+end
+_genv.__ugcMulti = nil
 
+-- ========== SERVICES + STATE ==========
 local Players    = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS        = game:GetService("UserInputService")
 local Workspace  = game:GetService("Workspace")
 local lp = Players.LocalPlayer
+if not lp then
+    warn("[UGC] sin LocalPlayer. Abortando.")
+    return
+end
+print("[UGC] services OK, lp =", lp.Name)
 
 local connections = {}
 local function track(c) table.insert(connections, c); return c end
+
+-- Forward declarations de TODO lo referenciado por closures de UI/setFeature
+local toggles = {}
+local espSubs = {}
+local espObjects = {}
+local tpKill, setInvisible, autoShootTick, getAimTargetByFov, setFeature, refreshEspSubs
 
 local state = {
     tpGeneration = 0,
@@ -57,9 +78,6 @@ local state = {
 }
 
 -- ========== HELPERS ==========
-local toggles = {}
-local tpKill, setInvisible, autoShootTick, getAimTargetByFov, setFeature, refreshEspSubs
-
 local function getChar()
     local c = lp.Character
     if not c or not c.Parent then return nil end
@@ -83,7 +101,7 @@ end
 local ATTR_NAMES = { "Team","TeamId","TeamID","TeamName","Role","Faction","Side","Allegiance" }
 local function isEnemy(plr)
     if not plr or plr == lp then return false end
-    local ally = getgenv and getgenv().__ugcAllyList
+    local ally = _genv.__ugcAllyList
     if type(ally) == "table" and ally[plr.UserId] then return false end
     if lp.Team and plr.Team and lp.Team == plr.Team then return false end
     if lp.TeamColor and plr.TeamColor and lp.TeamColor == plr.TeamColor
@@ -152,38 +170,63 @@ getAimTargetByFov = function(fov)
     return best
 end
 
+local function predictPosition(hrp)
+    if not hrp then return nil end
+    local vel = hrp.AssemblyLinearVelocity
+    if vel.Magnitude < 2 then return hrp.Position end
+    return hrp.Position + vel * CONFIG.predictionLead
+end
+
 local function jitterOffset()
     local ang = math.rad(math.random(-35, 35))
     local r = math.random(1, 3)
     return Vector3.new(math.cos(ang) * r, math.random(0, 2), math.sin(ang) * r)
 end
 
-local function rotateHrpTo(targetPos, saveRestore)
+-- Rota HRP hacia pos. Devuelve { cf, auto, camCF, camType } para restaurar.
+local function rotateHrpTo(targetPos)
     local _, hum, hrp = getChar()
     if not hrp or not hum or not targetPos then return nil end
-    local savedAuto = hum.AutoRotate
-    local savedCF = hrp.CFrame
+    local cam = Workspace.CurrentCamera
+    local saved = {
+        cf = hrp.CFrame,
+        auto = hum.AutoRotate,
+        camCF = cam and cam.CFrame or nil,
+        camType = cam and cam.CameraType or nil,
+    }
     hum.AutoRotate = false
+    if cam then
+        cam.CameraType = Enum.CameraType.Scriptable
+    end
     local flat = Vector3.new(targetPos.X, hrp.Position.Y, targetPos.Z)
     if (flat - hrp.Position).Magnitude > 0.1 then
         pcall(function() hrp.CFrame = CFrame.lookAt(hrp.Position, flat) end)
     end
-    return { cf = savedCF, auto = savedAuto }
+    return saved
 end
 
 local function restoreHrpRot(saved)
     if not saved then return end
     local _, hum, hrp = getChar()
-    if not hrp then return end
-    pcall(function()
-        local pos = hrp.Position
-        hrp.CFrame = CFrame.new(pos) * (saved.cf - saved.cf.Position)
-        if hum then hum.AutoRotate = saved.auto end
-    end)
+    if hrp then
+        pcall(function()
+            local pos = hrp.Position
+            hrp.CFrame = CFrame.new(pos) * (saved.cf - saved.cf.Position)
+        end)
+    end
+    if hum then hum.AutoRotate = saved.auto end
+    local cam = Workspace.CurrentCamera
+    if cam and saved.camCF then
+        pcall(function()
+            cam.CFrame = saved.camCF
+            if saved.camType then cam.CameraType = saved.camType end
+        end)
+    end
 end
 
 -- ========== HOOK Tool:Activate (silent aim) ==========
-if not getgenv().__ugcActivateHooked then
+print("[UGC] instalando hook __namecall...")
+if not _genv.__ugcActivateHooked then
     local ok, err = pcall(function()
         local mt = getrawmetatable(game)
         local old = mt.__namecall
@@ -199,7 +242,7 @@ if not getgenv().__ugcActivateHooked then
                     target = getAimTargetByFov(CONFIG.aimbotFov)
                 end
                 if target then
-                    local saved = rotateHrpTo(target.Position, true)
+                    local saved = rotateHrpTo(target.Position)
                     local result = old(self, ...)
                     task.wait(CONFIG.rotateRestoreDelay)
                     restoreHrpRot(saved)
@@ -210,44 +253,67 @@ if not getgenv().__ugcActivateHooked then
         end)
         setreadonly(mt, true)
     end)
-    getgenv().__ugcActivateHooked = ok and true or false
+    _genv.__ugcActivateHooked = ok and true or false
+    if ok then
+        print("[UGC] hook __namecall instalado")
+    else
+        warn("[UGC] hook falló:", tostring(err))
+    end
+else
+    print("[UGC] hook ya estaba instalado de run previo")
 end
 
 -- ========== GUI ==========
+print("[UGC] creando GUI...")
 local gui = Instance.new("ScreenGui")
 gui.Name = "__ugcMulti"
 gui.ResetOnSpawn = false
 gui.IgnoreGuiInset = true
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
-local parentOK = pcall(function()
-    gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
-end)
-if not parentOK or not gui.Parent then
-    pcall(function() gui.Parent = lp:WaitForChild("PlayerGui", 5) end)
+-- Intentos de parent, verificando cada uno
+local parentCandidates = {}
+if type(gethui) == "function" then
+    table.insert(parentCandidates, function() return gethui() end)
 end
-if not gui.Parent then return end
-getgenv().__ugcMulti = gui
+table.insert(parentCandidates, function() return game:GetService("CoreGui") end)
+table.insert(parentCandidates, function() return lp:WaitForChild("PlayerGui", 3) end)
 
-local MAIN_BG   = Color3.fromRGB(24, 26, 32)
-local PANEL_BG  = Color3.fromRGB(32, 34, 42)
-local ACCENT    = Color3.fromRGB(100, 200, 120)
-local ACCENT_OFF= Color3.fromRGB(55, 58, 68)
-local TEXT      = Color3.fromRGB(220, 224, 232)
-local TEXT_DIM  = Color3.fromRGB(140, 145, 158)
-local RED       = Color3.fromRGB(200, 70, 70)
+for i, getter in ipairs(parentCandidates) do
+    local ok, parent = pcall(getter)
+    if ok and parent and typeof(parent) == "Instance" then
+        local ok2 = pcall(function() gui.Parent = parent end)
+        if ok2 and gui.Parent == parent then
+            print(("[UGC] GUI parent = %s (%s)"):format(parent:GetFullName(), parent.ClassName))
+            break
+        end
+    end
+end
+
+if not gui.Parent then
+    warn("[UGC] no pude parentear GUI en ningún contenedor. Abortando.")
+    return
+end
+
+_genv.__ugcMulti = gui
+
+-- Colores
+local MAIN_BG    = Color3.fromRGB(24, 26, 32)
+local PANEL_BG   = Color3.fromRGB(32, 34, 42)
+local ACCENT     = Color3.fromRGB(100, 200, 120)
+local ACCENT_OFF = Color3.fromRGB(55, 58, 68)
+local TEXT       = Color3.fromRGB(220, 224, 232)
+local TEXT_DIM   = Color3.fromRGB(140, 145, 158)
+local RED        = Color3.fromRGB(200, 70, 70)
 
 local main = Instance.new("Frame")
-main.Size = UDim2.fromOffset(240, 420)
+main.Size = UDim2.fromOffset(240, 440)
 main.Position = UDim2.fromOffset(24, 100)
 main.BackgroundColor3 = MAIN_BG
 main.BorderSizePixel = 0
 main.Parent = gui
-Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
-local stroke = Instance.new("UIStroke", main)
-stroke.Color = Color3.fromRGB(45, 48, 58)
-stroke.Thickness = 1
-stroke.Transparency = 0.4
+local mc = Instance.new("UICorner"); mc.CornerRadius = UDim.new(0, 8); mc.Parent = main
+local ms = Instance.new("UIStroke"); ms.Color = Color3.fromRGB(45, 48, 58); ms.Thickness = 1; ms.Transparency = 0.4; ms.Parent = main
 
 -- Header
 local header = Instance.new("Frame")
@@ -266,10 +332,10 @@ title.Font = Enum.Font.GothamMedium
 title.TextXAlignment = Enum.TextXAlignment.Left
 title.Parent = header
 
-local function mkHeaderBtn(x, txt, color)
+local function mkHeaderBtn(xOff, txt, color)
     local b = Instance.new("TextButton")
     b.Size = UDim2.fromOffset(22, 22)
-    b.Position = UDim2.new(1, x, 0, 6)
+    b.Position = UDim2.new(1, xOff, 0, 6)
     b.BackgroundColor3 = color or PANEL_BG
     b.Text = txt
     b.TextColor3 = TEXT
@@ -278,14 +344,13 @@ local function mkHeaderBtn(x, txt, color)
     b.BorderSizePixel = 0
     b.AutoButtonColor = false
     b.Parent = header
-    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 4); c.Parent = b
     return b
 end
-
 local closeBtn = mkHeaderBtn(-30, "×", RED)
 local minBtn   = mkHeaderBtn(-56, "—")
 
--- Content holder
+-- Content
 local content = Instance.new("Frame")
 content.Size = UDim2.new(1, 0, 1, -34)
 content.Position = UDim2.fromOffset(0, 34)
@@ -300,7 +365,7 @@ scroll.BorderSizePixel = 0
 scroll.ScrollBarThickness = 2
 scroll.ScrollBarImageColor3 = ACCENT_OFF
 scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+pcall(function() scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y end)
 scroll.Parent = content
 
 local layout = Instance.new("UIListLayout")
@@ -318,7 +383,7 @@ local function mkSection(text)
     lbl.Font = Enum.Font.GothamBold
     lbl.TextXAlignment = Enum.TextXAlignment.Left
     lbl.Parent = scroll
-    local p = Instance.new("UIPadding", lbl); p.PaddingLeft = UDim.new(0, 4)
+    local p = Instance.new("UIPadding"); p.PaddingLeft = UDim.new(0, 4); p.Parent = lbl
     return lbl
 end
 
@@ -330,7 +395,7 @@ local function mkToggle(featureName, label)
     btn.BorderSizePixel = 0
     btn.AutoButtonColor = false
     btn.Parent = scroll
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 5); c.Parent = btn
 
     local dot = Instance.new("Frame")
     dot.Size = UDim2.fromOffset(10, 10)
@@ -338,7 +403,7 @@ local function mkToggle(featureName, label)
     dot.BackgroundColor3 = ACCENT_OFF
     dot.BorderSizePixel = 0
     dot.Parent = btn
-    Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+    local dc = Instance.new("UICorner"); dc.CornerRadius = UDim.new(1, 0); dc.Parent = dot
 
     local txt = Instance.new("TextLabel")
     txt.Size = UDim2.new(1, -34, 1, 0)
@@ -378,24 +443,23 @@ local function mkButton(label, callback)
     btn.BorderSizePixel = 0
     btn.AutoButtonColor = false
     btn.Parent = scroll
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 5); c.Parent = btn
     btn.Activated:Connect(callback)
     return btn
 end
 
--- Sections
+-- Combat section
 mkSection("Combat")
 mkToggle("tpKill", "TP-Kill (loop)")
 mkToggle("autoShoot", "Auto-Shoot")
 mkToggle("aimbot", "Silent Aim")
 mkToggle("aimlock", "Aimlock")
 
+-- Visual section
 mkSection("Visual")
 mkToggle("invisible", "Invisible (local)")
 mkToggle("esp", "ESP")
 
--- ESP subs
-local espSubs = {}
 local function mkEspSub(featureName, label)
     local btn = Instance.new("TextButton")
     btn.Size = UDim2.new(1, -8, 0, 22)
@@ -405,7 +469,7 @@ local function mkEspSub(featureName, label)
     btn.BorderSizePixel = 0
     btn.AutoButtonColor = false
     btn.Parent = scroll
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 4)
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 4); c.Parent = btn
 
     local dot = Instance.new("Frame")
     dot.Size = UDim2.fromOffset(8, 8)
@@ -413,7 +477,7 @@ local function mkEspSub(featureName, label)
     dot.BackgroundColor3 = ACCENT_OFF
     dot.BorderSizePixel = 0
     dot.Parent = btn
-    Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+    local dc = Instance.new("UICorner"); dc.CornerRadius = UDim.new(1, 0); dc.Parent = dot
 
     local txt = Instance.new("TextLabel")
     txt.Size = UDim2.new(1, -50, 1, 0)
@@ -448,19 +512,20 @@ mkEspSub("espBox", "Box")
 mkEspSub("espHealth", "Health")
 mkEspSub("espDistance", "Distance")
 
+-- Tools section
 mkSection("Tools")
-local allyBtn = mkButton("Mark nearest as ally", function()
+local allyBtn   -- declara antes para que el callback lo capture correctamente
+allyBtn = mkButton("Mark nearest as ally", function()
     local plr = getNearestEnemyInfo()
     if not plr then return end
-    getgenv().__ugcAllyList = getgenv().__ugcAllyList or {}
-    local a = getgenv().__ugcAllyList
-    a[plr.UserId] = not a[plr.UserId] or nil
-    allyBtn.Text = ("Allies: %d"):format((function()
-        local n = 0; for _ in pairs(a) do n += 1 end; return n
-    end)())
+    _genv.__ugcAllyList = _genv.__ugcAllyList or {}
+    local a = _genv.__ugcAllyList
+    if a[plr.UserId] then a[plr.UserId] = nil else a[plr.UserId] = true end
+    local n = 0; for _ in pairs(a) do n += 1 end
+    allyBtn.Text = ("Allies: %d"):format(n)
 end)
 local function countAllies()
-    local a = getgenv().__ugcAllyList or {}
+    local a = _genv.__ugcAllyList or {}
     local n = 0; for _ in pairs(a) do n += 1 end
     return n
 end
@@ -469,17 +534,19 @@ allyBtn.Text = "Allies: " .. countAllies()
 local status = Instance.new("TextLabel")
 status.Size = UDim2.new(1, -8, 0, 16)
 status.BackgroundTransparency = 1
-status.Text = "v1.2 · PlaceId " .. game.PlaceId
+status.Text = "v1.3 · PlaceId " .. game.PlaceId
 status.TextColor3 = TEXT_DIM
 status.TextSize = 10
 status.Font = Enum.Font.Gotham
 status.TextXAlignment = Enum.TextXAlignment.Left
 status.Parent = scroll
-Instance.new("UIPadding", status).PaddingLeft = UDim.new(0, 4)
+local sp = Instance.new("UIPadding"); sp.PaddingLeft = UDim.new(0, 4); sp.Parent = status
 
 refreshEspSubs = function()
     for _, s in ipairs(espSubs) do s.render() end
 end
+
+print("[UGC] GUI construida, conectando eventos...")
 
 -- Drag
 local dragging, dragStart, startPos
@@ -506,18 +573,16 @@ end))
 
 -- Minimize
 local minimized = false
-local expandedSize = UDim2.fromOffset(240, 420)
-local minSize = UDim2.fromOffset(240, 34)
+local expandedSize = UDim2.fromOffset(240, 440)
+local minSize      = UDim2.fromOffset(240, 34)
 minBtn.Activated:Connect(function()
     minimized = not minimized
     main.Size = minimized and minSize or expandedSize
     content.Visible = not minimized
     minBtn.Text = minimized and "□" or "—"
 end)
-
 closeBtn.Activated:Connect(function() gui.Enabled = false end)
 
--- Keybinds
 track(UIS.InputBegan:Connect(function(inp, gpe)
     if gpe then return end
     local k = inp.KeyCode
@@ -534,7 +599,7 @@ track(lp.CharacterAdded:Connect(function()
     if state.features.invisible then pcall(setInvisible, true) end
 end))
 
--- ========== Feature dispatcher ==========
+-- ========== FEATURE DISPATCHER ==========
 setFeature = function(name, value)
     if state.features[name] == value then return end
     state.features[name] = value
@@ -543,14 +608,15 @@ setFeature = function(name, value)
 
     if name == "esp" then
         if not value then
-            -- hide all esp on disable
             for _, o in pairs(espObjects) do
-                o.line.Visible = false; o.box.Visible = false
-                o.healthBg.Visible = false; o.healthFg.Visible = false
-                o.distanceText.Visible = false
+                pcall(function()
+                    o.line.Visible = false; o.box.Visible = false
+                    o.healthBg.Visible = false; o.healthFg.Visible = false
+                    o.distanceText.Visible = false
+                end)
             end
         end
-        refreshEspSubs()
+        if refreshEspSubs then pcall(refreshEspSubs) end
     end
 
     if value then
@@ -573,88 +639,78 @@ setFeature = function(name, value)
             end)
         elseif name == "aimbot" and state.features.aimlock then
             state.features.aimlock = false
-            toggles.aimlockRender and toggles.aimlockRender()
+            if toggles.aimlockRender then pcall(toggles.aimlockRender) end
         elseif name == "aimlock" and state.features.aimbot then
             state.features.aimbot = false
-            toggles.aimbotRender and toggles.aimbotRender()
+            if toggles.aimbotRender then pcall(toggles.aimbotRender) end
         end
     else
         if name == "invisible" then pcall(setInvisible, false) end
     end
 end
 
--- ========== TP-KILL (loop con tracking) ==========
+-- ========== TP-KILL con predicción ==========
 tpKill = function(targetPlayer)
     if not targetPlayer or targetPlayer == lp then return false end
-    local myGen = (function()
-        state.tpGeneration += 1
-        return state.tpGeneration
-    end)()
+    if os.clock() - state.lastTpTime < CONFIG.teleportCooldown then return false end
+    local knife0 = findTool(CONFIG.knifeName)
+    if not knife0 then return false end
+
+    state.tpGeneration += 1
+    local myGen = state.tpGeneration
+    state.lastTpTime = os.clock()
     local startTime = os.clock()
     local lastSwing = 0
     local lastHealth = nil
     local noProgress = 0
 
     while os.clock() - startTime < CONFIG.killTimeout do
-        if state.tpGeneration ~= myGen then return false end
-        if not state.features.tpKill then return false end
+        if state.tpGeneration ~= myGen or not state.features.tpKill then return false end
 
         local _, tHum, tHrp = getTargetChar(targetPlayer)
         if not tHum or not tHrp then return true end
+
         if lastHealth and tHum.Health >= lastHealth then
             noProgress += 1
             if noProgress >= CONFIG.killMaxNoProgress then return false end
-        else
-            noProgress = 0
-        end
+        else noProgress = 0 end
         lastHealth = tHum.Health
 
         local char, hum, hrp = getChar()
         if not char or not hrp or not hum or hum.Health <= 0 then return false end
 
-        local knife, inBackpack = findTool(CONFIG.knifeName)
+        local knife, inBag = findTool(CONFIG.knifeName)
         if not knife then return false end
         if knife.Parent ~= char then
-            if inBackpack then
-                pcall(function() hum:EquipTool(knife) end)
-                task.wait()
-            end
+            if inBag then pcall(function() hum:EquipTool(knife) end); task.wait() end
             knife = char:FindFirstChild(CONFIG.knifeName)
             if not knife or not knife:IsA("Tool") then return false end
         end
 
-        local dist = (hrp.Position - tHrp.Position).Magnitude
+        -- Predicción: apunta a donde el target ESTARÁ
+        local aimPos = predictPosition(tHrp)
+        local dist = (hrp.Position - aimPos).Magnitude
         if dist > CONFIG.maxTeleportDist then return false end
 
         if dist > CONFIG.reach then
             hrp.AssemblyLinearVelocity = Vector3.zero
             hrp.AssemblyAngularVelocity = Vector3.zero
-            pcall(function() hrp.CFrame = CFrame.new(tHrp.Position + jitterOffset()) end)
+            pcall(function() hrp.CFrame = CFrame.new(aimPos + jitterOffset()) end)
             task.wait()
             if state.tpGeneration ~= myGen then return false end
-            local _, _, hrp2 = getChar()
-            local _, _, tHrp2 = getTargetChar(targetPlayer)
-            if not hrp2 or not tHrp2 then return false end
-            if (hrp2.Position - tHrp2.Position).Magnitude > CONFIG.reach + 4 then
-                task.wait(0.05)
-                continue
-            end
-            hrp, tHrp = hrp2, tHrp2
         end
 
-        -- Face target (server valida facing para hit de cuchillo)
-        local saved = rotateHrpTo(tHrp.Position, false)
+        -- Rota HRP (con cámara protegida) y golpea
+        local savedRot = rotateHrpTo(aimPos)
         if os.clock() - lastSwing >= CONFIG.swingCooldown then
             lastSwing = os.clock()
-            local _, hum2 = getChar()
-            if hum2 then
-                local curKnife = char:FindFirstChild(CONFIG.knifeName)
-                if curKnife and curKnife:IsA("Tool") then
-                    pcall(function() curKnife:Activate() end)
-                end
+            local curKnife = char:FindFirstChild(CONFIG.knifeName)
+            if curKnife and curKnife:IsA("Tool") then
+                pcall(function() curKnife:Activate() end)
             end
         end
-        task.wait(0.03)
+        task.wait(0.04)
+        restoreHrpRot(savedRot)
     end
     return false
 end
@@ -686,7 +742,7 @@ setInvisible = function(on)
     end
 end
 
--- ========== AUTO-SHOOT (rotación directa, sin cámara) ==========
+-- ========== AUTO-SHOOT con cámara protegida ==========
 autoShootTick = function()
     if state.autoShootBusy or not state.features.autoShoot then return end
     state.autoShootBusy = true
@@ -697,25 +753,18 @@ autoShootTick = function()
     end
 
     local targetPlr, targetHrp, dist = getNearestEnemyInfo()
-    if not targetPlr or not targetHrp then
-        state.autoShootBusy = false; return
-    end
+    if not targetPlr or not targetHrp then state.autoShootBusy = false; return end
     if CONFIG.autoShootMaxRange > 0 and dist > CONFIG.autoShootMaxRange then
         state.autoShootBusy = false; return
     end
 
-    -- Equip gun si no está
     local gun, inBag = findTool(CONFIG.gunName)
     if not gun then
-        -- fallback: cualquier Tool equipada
         local t = char:FindFirstChildOfClass("Tool")
         if t then gun = t else state.autoShootBusy = false; return end
     end
     if gun.Parent ~= char then
-        if inBag then
-            pcall(function() hum:EquipTool(gun) end)
-            task.wait()
-        end
+        if inBag then pcall(function() hum:EquipTool(gun) end); task.wait() end
         gun = char:FindFirstChild(CONFIG.gunName) or char:FindFirstChildOfClass("Tool")
         if not gun then state.autoShootBusy = false; return end
     end
@@ -724,67 +773,50 @@ autoShootTick = function()
         state.autoShootBusy = false; return
     end
 
-    -- Rotar HRP hacia target
-    local saved = rotateHrpTo(targetHrp.Position, true)
+    -- Predicción + rotación con cámara protegida (fix del "camera spin")
+    local aimPos = predictPosition(targetHrp)
+    local saved = rotateHrpTo(aimPos)
     task.wait()
 
-    -- Revalidar tras el frame
-    local char2, hum2, hrp2 = getChar()
+    local char2, hum2 = getChar()
     if not char2 or not hum2 or hum2.Health <= 0 then
         restoreHrpRot(saved); state.autoShootBusy = false; return
     end
-    local _, tHum2, tHrp2 = getTargetChar(targetPlr)
-    if not tHum2 or not tHrp2 then
-        restoreHrpRot(saved); state.autoShootBusy = false; return
-    end
+    local _, tHum2, _ = getTargetChar(targetPlr)
+    if not tHum2 then restoreHrpRot(saved); state.autoShootBusy = false; return end
     local curGun = char2:FindFirstChild(gun.Name) or char2:FindFirstChildOfClass("Tool")
-    if not curGun then
-        restoreHrpRot(saved); state.autoShootBusy = false; return
-    end
+    if not curGun then restoreHrpRot(saved); state.autoShootBusy = false; return end
 
     state.toolCooldowns[curGun.Name] = os.clock()
     pcall(function() curGun:Activate() end)
     task.wait(0.05)
-
     restoreHrpRot(saved)
     state.autoShootBusy = false
 end
 
 -- ========== ESP ==========
-local Drawing = (typeof(Drawing) == "table" and Drawing) or nil
-local espObjects = {}
+local DrawingLib = (typeof(Drawing) == "table") and Drawing or nil
+if DrawingLib then print("[UGC] Drawing disponible") else warn("[UGC] Drawing NO disponible, ESP inerte") end
 
 local function getEsp(plr)
-    if not Drawing then return nil end
+    if not DrawingLib then return nil end
     if not espObjects[plr] then
         local o = {
-            line = Drawing.new("Line"),
-            box = Drawing.new("Square"),
-            healthBg = Drawing.new("Square"),
-            healthFg = Drawing.new("Square"),
-            distanceText = Drawing.new("Text"),
+            line = DrawingLib.new("Line"),
+            box  = DrawingLib.new("Square"),
+            healthBg = DrawingLib.new("Square"),
+            healthFg = DrawingLib.new("Square"),
+            distanceText = DrawingLib.new("Text"),
         }
-        o.line.Thickness = 1
-        o.line.Transparency = 0.55
-        o.line.Visible = false
-        o.box.Thickness = 1
-        o.box.Filled = false
-        o.box.Transparency = 0.7
-        o.box.Visible = false
-        o.healthBg.Filled = true
-        o.healthBg.Color = Color3.fromRGB(30, 32, 40)
-        o.healthBg.Transparency = 0.4
-        o.healthBg.Visible = false
-        o.healthFg.Filled = true
-        o.healthFg.Color = Color3.fromRGB(120, 220, 120)
-        o.healthFg.Transparency = 0.55
-        o.healthFg.Visible = false
-        o.distanceText.Size = 11
-        o.distanceText.Center = true
-        o.distanceText.Outline = true
-        o.distanceText.OutlineColor = Color3.fromRGB(0, 0, 0)
-        o.distanceText.Color = Color3.fromRGB(230, 232, 238)
-        o.distanceText.Visible = false
+        o.line.Thickness = 1; o.line.Transparency = 0.55; o.line.Visible = false
+        o.box.Thickness = 1; o.box.Filled = false; o.box.Transparency = 0.7; o.box.Visible = false
+        o.healthBg.Filled = true; o.healthBg.Color = Color3.fromRGB(30, 32, 40)
+        o.healthBg.Transparency = 0.4; o.healthBg.Visible = false
+        o.healthFg.Filled = true; o.healthFg.Color = Color3.fromRGB(120, 220, 120)
+        o.healthFg.Transparency = 0.55; o.healthFg.Visible = false
+        o.distanceText.Size = 11; o.distanceText.Center = true
+        o.distanceText.Outline = true; o.distanceText.OutlineColor = Color3.fromRGB(0, 0, 0)
+        o.distanceText.Color = Color3.fromRGB(230, 232, 238); o.distanceText.Visible = false
         espObjects[plr] = o
     end
     return espObjects[plr]
@@ -796,7 +828,6 @@ local function destroyEsp(plr)
     for _, v in pairs(o) do pcall(function() v:Remove() end) end
     espObjects[plr] = nil
 end
-
 track(Players.PlayerRemoving:Connect(function(plr) destroyEsp(plr) end))
 
 local function anyEspOn()
@@ -807,7 +838,7 @@ end
 local function espTick()
     local cam = Workspace.CurrentCamera
     if not cam then return end
-    local myChar, myHum, myHrp = getChar()
+    local _, _, myHrp = getChar()
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= lp and isEnemy(plr) then
             local char = plr.Character
@@ -816,13 +847,10 @@ local function espTick()
                 local head = char:FindFirstChild("Head")
                 local hum = char:FindFirstChildOfClass("Humanoid")
                 if hrp and head and hum and hum.Health > 0 then
-                    local topW = head.Position + Vector3.new(0, 0.5, 0)
-                    local botW = hrp.Position - Vector3.new(0, 2.7, 0)
-                    local topS, topOn = cam:WorldToViewportPoint(topW)
-                    local botS, botOn = cam:WorldToViewportPoint(botW)
+                    local topS, topOn = cam:WorldToViewportPoint(head.Position + Vector3.new(0, 0.5, 0))
+                    local botS, botOn = cam:WorldToViewportPoint(hrp.Position - Vector3.new(0, 2.7, 0))
                     local o = getEsp(plr)
-                    if not o then continue end
-                    if topOn and botOn and topS.Z > 0 and botS.Z > 0 then
+                    if o and topOn and botOn and topS.Z > 0 and botS.Z > 0 then
                         local h = math.abs(botS.Y - topS.Y)
                         local w = h * 0.55
                         local bx = topS.X - w / 2
@@ -844,19 +872,14 @@ local function espTick()
 
                         if state.features.espHealth then
                             local pct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-                            local hx = bx - 5
                             o.healthBg.Visible = true
                             o.healthBg.Size = Vector2.new(2, h)
-                            o.healthBg.Position = Vector2.new(hx, by)
+                            o.healthBg.Position = Vector2.new(bx - 5, by)
                             o.healthFg.Visible = true
                             o.healthFg.Size = Vector2.new(2, h * pct)
-                            o.healthFg.Position = Vector2.new(hx, by + h * (1 - pct))
-                            o.healthFg.Color = Color3.fromRGB(
-                                80 + 155 * (1 - pct), 80 + 155 * pct, 70
-                            )
-                        else
-                            o.healthBg.Visible = false; o.healthFg.Visible = false
-                        end
+                            o.healthFg.Position = Vector2.new(bx - 5, by + h * (1 - pct))
+                            o.healthFg.Color = Color3.fromRGB(80 + 155 * (1 - pct), 80 + 155 * pct, 70)
+                        else o.healthBg.Visible = false; o.healthFg.Visible = false end
 
                         if state.features.espDistance and myHrp then
                             local d = (myHrp.Position - hrp.Position).Magnitude
@@ -864,7 +887,7 @@ local function espTick()
                             o.distanceText.Text = math.floor(d) .. "m"
                             o.distanceText.Position = Vector2.new(bx + w / 2, by + h + 1)
                         else o.distanceText.Visible = false end
-                    else
+                    elseif o then
                         o.line.Visible = false; o.box.Visible = false
                         o.healthBg.Visible = false; o.healthFg.Visible = false
                         o.distanceText.Visible = false
@@ -893,8 +916,10 @@ local function cleanup()
     connections = {}
     for plr, _ in pairs(espObjects) do pcall(destroyEsp, plr) end
     pcall(function() gui:Destroy() end)
-    if getgenv().__ugcMulti == gui then getgenv().__ugcMulti = nil end
-    if getgenv().__ugcMultiCleanup == cleanup then getgenv().__ugcMultiCleanup = nil end
+    if _genv.__ugcMulti == gui then _genv.__ugcMulti = nil end
+    if _genv.__ugcMultiCleanup == cleanup then _genv.__ugcMultiCleanup = nil end
 end
 
-getgenv().__ugcMultiCleanup = cleanup
+_genv.__ugcMultiCleanup = cleanup
+
+print("[UGC] v1.3 listo. Si ves 'gui parent = X' arriba y esta línea, el menú está en pantalla.")

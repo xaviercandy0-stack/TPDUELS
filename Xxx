@@ -517,19 +517,30 @@ local function decodePNG(data)
 end
 
 local function httpGet(url)
-    local body = (syn and syn.request) or (http and http.request) or http_request or request
-    if body then
-        local ok2, r = pcall(body, { Url = url, Method = "GET" })
-        if ok2 and r and r.Body and #r.Body > 120 then return r.Body end
+    local req = (syn and syn.request) or (http and http.request) or http_request or request
+    if not req then return nil end
+    local result = nil
+    local done = false
+    task.spawn(function()
+        local ok, r = pcall(req, { Url = url, Method = "GET" })
+        if ok and r and r.Body and #r.Body > 120 then
+            result = r.Body
+        end
+        done = true
+    end)
+    local start = tick()
+    while not done and tick() - start < 10 do
+        task.wait(0.1)
     end
-    return nil
+    return result
 end
 
 local function encUrl(u)
     return (u:gsub("([^%w%-%._~])", function(c) return string.format("%%%02X", c:byte()) end))
 end
 
-local function loadImage(url)
+local function loadImage(url, progress)
+    progress = progress or function() end
     url = (url or ""):gsub("%s+", "")
     if url == "" then return nil, "URL vacía" end
 
@@ -540,40 +551,56 @@ local function loadImage(url)
 
     local bytes
     if url:match("^data:image") then
+        progress("Leyendo Data URI...")
         local b = url:match("base64,(.*)")
         if not b then return nil, "data URI inválido" end
         bytes = b64dec(b)
     else
+        progress("Descargando proxy 1...")
         bytes = httpGet("https://wsrv.nl/?url=" .. encUrl(url) .. "&output=png&il=0&w=512&h=512&fit=inside")
         if not bytes then
+            progress("Descargando proxy 2...")
             bytes = httpGet("https://api.allorigins.win/raw?url=" .. encUrl(url))
         end
         if not bytes then
+            progress("Descargando directo...")
             bytes = httpGet(url)
         end
     end
 
-    if not bytes then return nil, "no se pudo descargar la imagen" end
+    if not bytes then return nil, "No se pudo descargar" end
 
+    progress("Decodificando PNG...")
     local img = decodePNG(bytes)
+    local ext = "jpg"
+    if bytes:sub(1, 8) == "\137PNG\r\n\26\n" then ext = "png" end
 
     if not img then
-        local b64 = b64enc(bytes)
-        local dataUri = "data:image/jpeg;base64," .. b64
+        progress("Convirtiendo JPG...")
         local ok, e = pcall(function()
-            local ei = AS:CreateEditableImageAsync(Content.fromUri(dataUri))
-            local w, h = ei.Size.X, ei.Size.Y
-            local buf = ei:ReadPixels(Vector2.zero, ei.Size)
-            local o = { w = w, h = h }
-            o.px = function(x, y)
-                local i = (y * w + x) * 4
-                return buffer.readu8(buf, i) / 255, buffer.readu8(buf, i + 1) / 255, buffer.readu8(buf, i + 2) / 255, buffer.readu8(buf, i + 3) / 255
+            if writefile and getcustomasset then
+                writefile("PSX_temp_img." .. ext, bytes)
+                local path = getcustomasset("PSX_temp_img." .. ext)
+                local ei = AS:CreateEditableImageAsync(Content.fromUri(path))
+                local w, h = ei.Size.X, ei.Size.Y
+                local buf = ei:ReadPixels(Vector2.zero, ei.Size)
+                local o = { w = w, h = h }
+                o.px = function(x, y)
+                    local i = (y * w + x) * 4
+                    return buffer.readu8(buf, i) / 255, buffer.readu8(buf, i + 1) / 255, buffer.readu8(buf, i + 2) / 255, buffer.readu8(buf, i + 3) / 255
+                end
+                img = o
+            else
+                error("no writefile")
             end
-            img = o
         end)
+        
         if not ok or not img then
+            progress("Convirtiendo Data URI...")
             local ok2, e2 = pcall(function()
-                local ei = AS:CreateEditableImageAsync(Content.fromUri(url))
+                local b64 = b64enc(bytes)
+                local dataUri = "data:image/jpeg;base64," .. b64
+                local ei = AS:CreateEditableImageAsync(Content.fromUri(dataUri))
                 local w, h = ei.Size.X, ei.Size.Y
                 local buf = ei:ReadPixels(Vector2.zero, ei.Size)
                 local o = { w = w, h = h }
@@ -583,14 +610,17 @@ local function loadImage(url)
                 end
                 img = o
             end)
-            if not ok2 or not img then return nil, "formato no soportado o imagen inaccesible" end
+            if not ok2 or not img then
+                return nil, "Error al procesar imagen"
+            end
         end
     end
 
+    progress("Guardando preview...")
     pcall(function()
         if writefile and getcustomasset then
-            writefile("PSX_preview.png", bytes)
-            PS.previewAsset = getcustomasset("PSX_preview.png")
+            writefile("PSX_preview." .. ext, bytes)
+            PS.previewAsset = getcustomasset("PSX_preview." .. ext)
         end
     end)
 
@@ -762,9 +792,12 @@ local status = txt(p1, "Sin imagen cargada", 9, C.muted, UDim2.fromOffset(2, nex
 local yLoad = nextRow(34)
 b3d(p1, "CARGAR IMAGEN", yLoad, C.text, function()
     local url = urlBox.Text
-    status.Text = "Descargando..."; status.TextColor3 = C.yellow
+    status.Text = "Iniciando..."; status.TextColor3 = C.yellow
     task.spawn(function()
-        local img, err = loadImage(url)
+        local img, err = loadImage(url, function(msg)
+            status.Text = msg
+            status.TextColor3 = C.yellow
+        end)
         if img then
             PS.img = img
             status.Text = ("Lista · %dx%d px"):format(img.w, img.h)
